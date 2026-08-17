@@ -1,0 +1,13 @@
+# Observed state. Local to each deployment, and a baseline committed by accident
+# would silence real drift on someone else's machine.
+/state/
+
+# Build output
+/skywatch
+
+# Findings output
+*.jsonl
+
+# Never commit an RPC endpoint: provider URLs carry API keys.
+.env
+.env.*

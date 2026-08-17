@@ -1,0 +1,278 @@
+# skywatch config for the Base fixture vault.
+#
+# Separate file because the fixture lives on Base and the production targets in
+# config.yaml live on Ethereum, while a run reads one RPC endpoint. Point
+# SKYWATCH_RPC_URL at a Base endpoint and run:
+#
+#   skywatch -config demo/skywatch.fixture.yaml -once
+#
+# The trigger table below is copied verbatim from config.yaml, on purpose. The
+# fixture is only useful as a test of the real rules, so it must not get its own
+# softer set.
+
+rpc_url_env: SKYWATCH_RPC_URL
+poll_interval: 60s
+state_dir: ./state-fixture
+confirmation_depth: 5
+
+targets:
+  - kind: morpho_vault_v2
+    name: fixture-base-usdc
+    address: "0xFIXTURE_ADDRESS_GOES_HERE"
+    note: >-
+      Vault V2 on Base deployed by demo/script/Deploy.s.sol. Same timelock shape
+      as the production targets, including the five selectors left at zero, so
+      the drift scripts can exercise rules that production will not trip on
+      demand.
+    role_watch:
+      - "0x000000000000000000000000000000000000A11cE" # Drift.s.sol default TARGET
+
+rules:
+  # --- Safe: derived fields, suppressed to avoid duplicate alerts --------------
+  # owners and modules already carry the full detail. Alerting on the counts as
+  # well means every signer change pages twice, and a monitor that double-reports
+  # trains people to skim.
+  - name: safe-owner-count-derived
+    match: "safe/*/owner_count"
+    severity: suppress
+    why: "Covered in full by the owners rule. Suppressed so one change produces one alert."
+
+  - name: safe-module-count-derived
+    match: "safe/*/module_count"
+    severity: suppress
+    why: "Covered in full by the modules rule."
+
+  - name: safe-policy-derived
+    match: "safe/*/policy"
+    severity: suppress
+    why: "Derived from threshold and owners, both of which alert on their own."
+
+  # --- Safe: the ones that matter ---------------------------------------------
+  - name: safe-singleton-changed
+    match: "safe/*/singleton"
+    severity: critical
+    why: >-
+      Slot 0 of the proxy points at the implementation. If it changes, the code
+      interpreting every other field is different code, so no other reading of
+      this Safe can be trusted until it is explained.
+    response: >-
+      Treat as compromise until proven otherwise. Halt any pending operations
+      through this Safe. Compare the new singleton against the canonical Safe
+      release addresses. Escalate immediately.
+
+  - name: safe-module-set-changed
+    match: "safe/*/modules"
+    severity: critical
+    why: >-
+      An enabled module can move funds with no signatures at all. Adding one is
+      functionally equivalent to bypassing the threshold, and it is far quieter
+      than changing the threshold itself.
+    response: >-
+      Identify the module and the transaction that enabled it. If it does not
+      correspond to a known governance action, treat as compromise, halt
+      operations through this Safe and escalate immediately.
+
+  - name: safe-threshold-collapsed-to-one
+    match: "safe/*/threshold"
+    when_to: "^1$"
+    severity: critical
+    why: >-
+      A threshold of 1 removes multi-party control entirely. Called out
+      separately from an ordinary threshold change because the consequence is
+      categorically different.
+    response: >-
+      Halt operations through this Safe. Confirm against the governance record
+      that this was deliberate. If it was not, escalate immediately.
+
+  - name: safe-threshold-changed
+    match: "safe/*/threshold"
+    severity: high
+    why: "Signing policy change. Legitimate ones exist, but all of them should be traceable to a decision."
+    response: >-
+      Match against the governance record. If there is no corresponding approved
+      action, escalate.
+
+  - name: safe-owner-set-changed
+    match: "safe/*/owners"
+    severity: critical
+    why: "A signer added or swapped changes who can move funds."
+    response: >-
+      Identify the transaction and confirm it against the governance record and
+      the expected signer roster. Unexplained signer changes are treated as
+      compromise.
+
+  - name: safe-guard-changed
+    match: "safe/*/guard"
+    severity: high
+    why: >-
+      A guard sits in the execution path of every transaction. Setting one can
+      censor or grief; removing an expected one silently removes a control.
+    response: "Confirm the change was deliberate and review the guard's code before allowing further execution."
+
+  - name: safe-fallback-handler-changed
+    match: "safe/*/fallback_handler"
+    severity: high
+    why: "The fallback handler receives calls for any unrecognised selector and can extend the Safe's behaviour."
+    response: "Confirm deliberate and review the new handler before allowing further execution."
+
+  # --- Morpho vault: derived fields -------------------------------------------
+  - name: vault-adapter-count-derived
+    match: "morpho_vault_v2/*/adapter_count"
+    severity: suppress
+    why: "Covered in full by the adapters rule."
+
+  # --- Morpho vault: roles ----------------------------------------------------
+  - name: vault-allocator-granted
+    match: "morpho_vault_v2/*/role.allocator[*]"
+    when_to: "^true$"
+    severity: critical
+    why: >-
+      setIsAllocator carries a zero timelock on these vaults. Every other
+      privileged action gives three to seven days of warning; this one gives
+      none. Periodic observation is the only control that covers it, which makes
+      this the single most load-bearing check in the table.
+    response: >-
+      Confirm against the governance record immediately. An allocator can move
+      capital between approved markets. If unexplained, treat as compromise and
+      escalate without waiting for confirmation.
+
+  - name: vault-allocator-revoked
+    match: "morpho_vault_v2/*/role.allocator[*]"
+    severity: high
+    why: "Losing an expected allocator is an availability problem rather than a theft one, but it still needs explaining."
+    response: "Confirm deliberate. If not, expect allocation operations to start failing."
+
+  - name: vault-sentinel-changed
+    match: "morpho_vault_v2/*/role.sentinel[*]"
+    severity: critical
+    why: >-
+      The sentinel is what revokes a malicious or mistaken pending action during
+      its timelock. Removing one removes the ability to stop anything that is
+      already in the queue.
+    response: "Confirm against the governance record. If unexplained, escalate immediately and review the pending action queue."
+
+  - name: vault-owner-changed
+    match: "morpho_vault_v2/*/owner"
+    severity: critical
+    why: "The owner sets the curator and the sentinels. It is the root of the vault's authority."
+    response: "Treat as compromise until confirmed against the governance record. Escalate immediately."
+
+  - name: vault-curator-changed
+    match: "morpho_vault_v2/*/curator"
+    severity: critical
+    why: "The curator sets caps and adapters, which is the entire risk surface of the vault."
+    response: "Treat as compromise until confirmed against the governance record. Escalate immediately."
+
+  # --- Morpho vault: timelocks ------------------------------------------------
+  # The set of selectors that execute instantly AND are still callable. Derived by
+  # intersecting the timelock and abdicated mappings, because neither means much
+  # alone: a zero timelock on an abdicated selector is harmless, the function can
+  # never be called again. On these five vaults nine selectors sit at zero and
+  # four of those are abdicated, so the real exposure is the remaining five.
+  # Alerting on all nine would be the textbook false positive.
+  - name: vault-instant-selector-set-changed
+    match: "morpho_vault_v2/*/instant_selectors"
+    severity: critical
+    why: >-
+      This is the set of privileged actions with no warning window. Anything
+      entering it can no longer be caught by watching the pending queue, because
+      it never appears in one. Anything leaving it has been either timelocked or
+      abdicated, which is a hardening step worth confirming was deliberate.
+    response: >-
+      Identify which selector moved and in which direction. A selector gaining
+      instant execution removes a control: confirm against the governance record
+      immediately and escalate if unexplained.
+
+  - name: vault-timelock-shortened
+    match: "morpho_vault_v2/*/timelock[*]"
+    when_to: "^0$"
+    severity: critical
+    why: >-
+      A timelock of zero means the action executes with no warning window, so
+      every downstream control that assumed time to react no longer applies.
+    response: "Confirm deliberate. If not, escalate immediately and review what actions became instant."
+
+  - name: vault-timelock-changed
+    match: "morpho_vault_v2/*/timelock[*]"
+    severity: high
+    why: >-
+      Changing a timelock changes the warning window for every future use of that
+      action, so it deserves an alert in its own right rather than only being
+      noticed when the action later fires.
+    response: "Confirm against the governance record and re-check that response procedures still fit the new window."
+
+  - name: vault-selector-abdicated
+    match: "morpho_vault_v2/*/abdicated[*]"
+    severity: high
+    why: >-
+      Abdication permanently renounces the ability to call a function. It is
+      usually a deliberate hardening step and it is irreversible, which is
+      exactly why it should never happen unnoticed.
+    response: "Confirm deliberate and recorded. Irreversible, so verify the intent was to give this up permanently."
+
+  # --- Morpho vault: wiring and caps ------------------------------------------
+  - name: vault-adapter-set-changed
+    match: "morpho_vault_v2/*/adapters"
+    severity: critical
+    why: "Adapters are where the vault's capital can actually go. Adding one extends the risk surface."
+    response: >-
+      Identify the adapter and confirm against the governance record. Review the
+      adapter's markets and caps before allowing allocation into it.
+
+  - name: vault-liquidity-adapter-changed
+    match: "morpho_vault_v2/*/liquidity_adapter"
+    severity: high
+    why: "The liquidity adapter is where deposits auto-allocate. Setting one on a manual vault silently changes its behaviour."
+    response: "Confirm against the governance record and re-check the vault's intended allocation policy still holds."
+
+  - name: vault-adapter-registry-changed
+    match: "morpho_vault_v2/*/adapter_registry"
+    severity: high
+    why: "The registry constrains which adapters are addable. Changing it widens what can be wired in later."
+    response: "Confirm deliberate and review what the new registry permits."
+
+  - name: vault-gate-changed
+    match: "morpho_vault_v2/*/gate.*"
+    severity: high
+    why: "Gates control who may hold or move shares and assets. They are the vault's access control."
+    response: "Confirm against the governance record and review the new gate's logic before further deposits."
+
+  - name: vault-asset-changed
+    match: "morpho_vault_v2/*/asset"
+    severity: critical
+    why: "A vault whose underlying asset changed is not the same vault. This should be impossible."
+    response: "Stop. Verify the address is still the intended vault and has not been confused with another deployment."
+
+  - name: vault-absolute-cap-changed
+    match: "morpho_vault_v2/*/cap.absolute[*]"
+    severity: high
+    why: "Absolute caps are the hard exposure ceiling per risk factor. Raising one increases maximum loss."
+    response: >-
+      Confirm against the governance record. An increase should have been visible
+      in the pending queue for its full timelock first; if it was not, find out
+      why.
+
+  - name: vault-relative-cap-changed
+    match: "morpho_vault_v2/*/cap.relative[*]"
+    severity: high
+    why: "Relative caps bound concentration as a share of the vault."
+    response: "Confirm against the governance record and re-check concentration against the vault's stated policy."
+
+  # --- Morpho vault: economics ------------------------------------------------
+  - name: vault-max-rate-changed
+    match: "morpho_vault_v2/*/max_rate"
+    severity: high
+    why: "maxRate bounds the interest the vault will recognise. Raising it changes the accounting ceiling."
+    response: "Confirm against the governance record."
+
+  - name: vault-fee-recipient-changed
+    match: "morpho_vault_v2/*/fee.*_recipient"
+    severity: high
+    why: "A fee recipient change redirects value. Small, quiet, and worth money."
+    response: "Confirm against the governance record. Unexplained recipient changes are treated as compromise."
+
+  - name: vault-fee-changed
+    match: "morpho_vault_v2/*/fee.*"
+    severity: medium
+    why: "These vaults are published at zero fees, so any non-zero fee is a departure from the stated terms."
+    response: "Confirm against the governance record and check the published vault terms still match."
